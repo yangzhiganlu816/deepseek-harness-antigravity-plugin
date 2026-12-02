@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="32" y1="32" x2="224" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="48" y1="64" x2="208" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#67E8F9"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer badge with ~10% transparent margin -->
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#bgGrad)"/>
+  <rect x="30" y="30" width="196" height="196" rx="42" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+
+  <!-- Orbital orchestration arc -->
+  <path d="M 68 158 C 78 96, 178 96, 188 158" stroke="url(#ringGrad)" stroke-width="8" stroke-linecap="round" opacity="0.9"/>
+
+  <!-- Commander node (top) -->
+  <circle cx="128" cy="78" r="20" fill="#FFFFFF"/>
+  <circle cx="128" cy="78" r="8" fill="#2563EB"/>
+
+  <!-- Dispatch arrows -->
+  <line x1="115" y1="94" x2="86" y2="146" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" opacity="0.95"/>
+  <line x1="141" y1="94" x2="170" y2="146" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" opacity="0.95"/>
+  <line x1="128" y1="98" x2="128" y2="154" stroke="#E0F2FE" stroke-width="6" stroke-linecap="round" stroke-dasharray="2 11"/>
+
+  <!-- Worker harness nodes (bottom) -->
+  <rect x="56" y="148" width="44" height="44" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#E0F2FE" stroke-width="4"/>
+  <path d="M 69 164 L 77 170 L 69 176" stroke="#38BDF8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="81" y1="176" x2="89" y2="176" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+
+  <rect x="156" y="148" width="44" height="44" rx="12" fill="#0F172A" fill-opacity="0.88" stroke="#E0F2FE" stroke-width="4"/>
+  <path d="M 169 164 L 177 170 L 169 176" stroke="#34D399" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="181" y1="176" x2="189" y2="176" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Center sync pill -->
+  <circle cx="128" cy="170" r="14" fill="#FFFFFF"/>
+  <circle cx="128" cy="170" r="6" fill="#06B6D4"/>
+</svg>

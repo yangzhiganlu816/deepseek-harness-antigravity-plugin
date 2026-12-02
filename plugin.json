@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "deepseek-harness",
+  "displayName": "DeepSeek Harness",
+  "version": "0.1.0",
+  "description": "Command and orchestrate local DeepSeek Harness (dsh) sessions, headless workers, parallel tasks, and plugins directly from Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my local DeepSeek Harness installation, profiles, and installed plugins",
+    "Delegate a read-only code audit of this workspace to DeepSeek Harness and summarize its findings",
+    "Split this refactoring task into parallel DeepSeek Harness headless workers and review their changes"
+  ],
+  "author": {
+    "name": "yangzhiganlu816",
+    "url": "https://github.com/yangzhiganlu816"
+  },
+  "homepage": "https://github.com/yangzhiganlu816/deepseek-harness-antigravity-plugin",
+  "repository": "https://github.com/yangzhiganlu816/deepseek-harness-antigravity-plugin",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "multi-agent",
+    "orchestration",
+    "coding-agent"
+  ]
+}
