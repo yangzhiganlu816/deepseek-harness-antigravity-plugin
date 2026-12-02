@@ -1,70 +1,63 @@
-# DeepSeek Harness Plugin for Antigravity
+# DeepSeek Harness Antigravity 插件
 
 <p align="center">
   <img src="assets/logo.svg" width="112" height="112" alt="DeepSeek Harness Commander Logo" />
 </p>
 
 <p align="center">
-  <strong>Command, supervise, and orchestrate local <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness (<code>dsh</code>)</a> agents directly from Google Antigravity.</strong>
+  <strong>让 Google Antigravity 中的模型直接指挥、调度和验收本地 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness (<code>dsh</code>)</a> 工作的原生插件（MCP + Skill + Subagent + Rules）。</strong>
 </p>
 
 <p align="center">
-  English | <a href="./README.zh-CN.md">简体中文</a>
+  简体中文 | <a href="./README.en.md">English</a>
 </p>
 
 ---
 
-## Why This Plugin?
+## 核心定位
 
-Let **Antigravity** act as the **architect, planner, and reviewer**, while delegating heavy coding, codebase audits, parallel subtasks, and plugin management to your local **DeepSeek Harness (`dsh`)** runtime.
+让 **Antigravity** 担任 **总架构师 / 指挥官 / 代码审查官**，把重体力编码、批量重构、代码审计、多任务并行执行以及 DSH 插件管理直接派发给本机的 **DeepSeek Harness (`dsh`)** 执行，形成「规划 → 派发 → 审查 → 同会话纠偏」的闭环工作流。
 
-- **Zero external dependencies**: Pure Node.js (`>= 20`) built-ins — no `npm install` required.
-- **Dual transport**: Ships a native **Stdio MCP Server** (`dsh_status`, `dsh_run_task`, `dsh_batch_tasks`, `dsh_list_sessions`, `dsh_list_plugins`, `dsh_manage_plugins`) **and** a **Skill + cross-platform CLI bridge** (`dsh-bridge.ps1` / `dsh-bridge.sh` / `dsh-bridge.mjs`).
-- **Automatic `dsh` & runtime discovery**: Automatically locates `dsh` / `dsh.cmd` via `DSH_BIN`, `PATH`, Windows Registry (`HKCU\Software\DeepSeekHarness\Command`), Desktop shortcuts, and standard macOS/Linux paths — and falls back to `agy-node` or DeepSeek Harness's bundled `node.exe` when global Node.js is not on `PATH`.
-- **Stateful multi-turn supervision**: Parses `dsh --profile headless --json` NDJSON streams, returns `sessionId`, `toolCalls`, and token `usage`, and resumes sessions with `--session-id` for iterative fixes.
-- **Parallel fan-out**: Run multiple independent DeepSeek Harness headless workers concurrently with bounded parallelism.
-- **Dynamic model overrides**: Inject temporary Cordis `--patch` YAML overlays (`provider`, `model`, `reasoningEffort`) per task without mutating your permanent profile config.
-- **Safety guardrails**: Includes always-on plugin rules (`rules/AGENTS.md`) and a dedicated `deepseek-harness-operator` subagent.
+### 主要特性
 
-## Architecture
+- **零外部依赖**：纯 Node.js（`>= 20`）内置模块实现，克隆即可使用，无需 `npm install`。
+- **双通道驱动（MCP 优先 + CLI 兜底）**：
+  - 内置标准 **Stdio MCP Server**，暴露 6 个结构化工具（`dsh_status`、`dsh_run_task`、`dsh_batch_tasks`、`dsh_list_sessions`、`dsh_list_plugins`、`dsh_manage_plugins`）。
+  - 同时附带 **Skill (`/deepseek-harness`) + 跨平台 CLI 桥接脚本**（`dsh-bridge.ps1` / `dsh-bridge.sh` / `dsh-bridge.mjs`），即使未挂载 MCP 也能直接运行。
+- **自动环境探测**：自动按 `DSH_BIN` → `PATH` → Windows 注册表（`HKCU\Software\DeepSeekHarness\Command`）→ 桌面快捷方式 → 常见安装路径查找 `dsh` / `dsh.cmd`；Windows 下未装全局 Node.js 时也能自动回退到 `agy-node` 或 DeepSeek Harness 内置的 `node.exe`。
+- **有状态多轮续聊**：解析 `dsh --profile headless --json` 的 NDJSON 事件流，提取 `sessionId`、文本输出、工具调用记录与 Token 统计，并支持传回 `sessionId` 在同一会话中持续指挥返工。
+- **并发多 Worker 调度**：通过 `dsh_batch_tasks` 将互不冲突的子任务并发派发给多个 DeepSeek Harness Headless Worker 并汇总结果。
+- **单次任务动态覆盖模型**：通过临时 `--patch` YAML 覆盖 `provider`、`model`、`reasoningEffort`，执行完自动清理，不污染原有配置。
+- **安全护栏与专用子代理**：内置 `rules/AGENTS.md`（最小权限原则、强制验收文件改动）与 `agents/deepseek-harness-operator.md` 专用调度子代理。
+
+## 架构总览
 
 ```text
-Antigravity Model (Architect / Commander)
-  ├── MCP Tools (scripts/mcp-server.mjs)
-  ├── Skill (/deepseek-harness) + CLI Bridge (scripts/dsh-bridge.{ps1,sh,mjs})
-  ├── Custom Agent (agents/deepseek-harness-operator.md)
-  └── Delegation Rules (rules/AGENTS.md)
+Antigravity 模型（指挥官 / 架构师 / 审查官）
+  ├── MCP 工具集 (scripts/mcp-server.mjs)
+  ├── Skill (/deepseek-harness) + CLI 桥接 (scripts/dsh-bridge.{ps1,sh,mjs})
+  ├── 专用子代理 (agents/deepseek-harness-operator.md)
+  └── 行为规范 (rules/AGENTS.md)
             │
             ▼  dsh --profile headless --json [--session-id ...] [--patch ...]
-Local DeepSeek Harness Runtime (Executor / Parallel Workers)
+本地 DeepSeek Harness 运行时（执行者 / 并发 Worker）
 ```
 
-## Components Bundled
+## 安装方式
 
-| Component | Path | Purpose |
-| --- | --- | --- |
-| **Manifest** | `plugin.json` | Antigravity v1 plugin manifest with starter prompts and SVG logo. |
-| **MCP Server** | `mcp_config.json` + `scripts/mcp-server.mjs` | Zero-dep JSON-RPC 2.0 Stdio MCP server exposing 6 `dsh_*` tools. |
-| **Skill** | `skills/deepseek-harness/SKILL.md` | Teaches Antigravity how to plan, delegate, supervise, and verify DSH tasks (`/deepseek-harness`). |
-| **Subagent** | `agents/deepseek-harness-operator.md` | Dedicated operator agent for managing DSH delegations in the background or as a primary agent. |
-| **Rules** | `rules/AGENTS.md` | Always-on safety guardrails (least-privilege permission modes, mandatory diff verification). |
-| **CLI Bridge** | `scripts/dsh-bridge.{mjs,ps1,sh}` | Standalone JSON CLI bridge with automatic Node.js and `dsh` discovery. |
+### 前置条件
+- 已安装 [Google Antigravity](https://antigravity.google)
+- 本机已安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（桌面版或 CLI 版）并在设置中配置好模型 API Key
 
-## Installation
-
-### Prerequisites
-- [Google Antigravity](https://antigravity.google) installed
-- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (Desktop or CLI) installed and configured with an API key / provider
-
-### Option 1: Antigravity CLI (Recommended)
+### 方式一：通过 Antigravity CLI 安装（推荐）
 
 ```bash
 agy plugin install https://github.com/yangzhiganlu816/deepseek-harness-antigravity-plugin
 ```
 
-### Option 2: Windows PowerShell Installer
+### 方式二：Windows PowerShell 一键安装
 
-Works even if global `node` is not on your Windows `PATH` (automatically configures `agy-node` or DeepSeek Harness's bundled `node.exe`):
+即使电脑没有全局安装 `node`，脚本也会自动把本地 `mcp_config.json` 指向 Antigravity 自带的 `agy-node` 或 DSH 内置的 `node.exe`：
 
 ```powershell
 git clone https://github.com/yangzhiganlu816/deepseek-harness-antigravity-plugin.git
@@ -72,7 +65,7 @@ cd deepseek-harness-antigravity-plugin
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-### Option 3: macOS / Linux Installer
+### 方式三：macOS / Linux 一键安装
 
 ```bash
 git clone https://github.com/yangzhiganlu816/deepseek-harness-antigravity-plugin.git
@@ -80,59 +73,41 @@ cd deepseek-harness-antigravity-plugin
 bash ./install.sh
 ```
 
-### Option 4: Manual Copy
-Copy this repository folder into `~/.gemini/config/plugins/deepseek-harness` (global) or `<workspace>/.agents/plugins/deepseek-harness` (workspace-scoped). Antigravity discovers it automatically.
+### 方式四：手动安装
+将本仓库目录复制到 `~/.gemini/config/plugins/deepseek-harness`（全局生效）或项目根目录的 `.agents/plugins/deepseek-harness`（仅当前项目生效），Antigravity 会自动发现并加载。
 
-## MCP Tools Reference
+## 内置 MCP 工具一览
 
-| Tool | Description |
+| 工具名 | 作用 |
 | --- | --- |
-| `dsh_status` | Detect `dsh` CLI path, Desktop version, `$DSH_HOME`, credentials status, and profiles. |
-| `dsh_run_task` | Execute a headless task (`task`, `cwd`, `sessionId`, `permissionMode`, `approvalPolicy`, `addDirs`, `provider`, `model`, `reasoningEffort`, `timeoutSeconds`). |
-| `dsh_batch_tasks` | Run multiple independent tasks concurrently (`tasks[]`, `maxConcurrency`). |
-| `dsh_list_sessions` | List recent persisted sessions under `$DSH_HOME/sessions`. |
-| `dsh_list_plugins` | Inspect installed plugins and bundles in any DSH profile (`desktop`, `web`, `headless`). |
-| `dsh_manage_plugins` | Add or remove DSH plugins via `dsh plugin --profile <name> add/remove`. |
+| `dsh_status` | 检查本机 `dsh` CLI 路径、桌面版版本、`$DSH_HOME`、凭据状态和已有 profile |
+| `dsh_run_task` | 向 DeepSeek Harness 派发单个任务或携带 `sessionId` 继续上一轮对话（支持权限预设、额外目录授权、临时模型覆盖与超时控制） |
+| `dsh_batch_tasks` | 将多个独立子任务按并发上限（`maxConcurrency`）并行派发给多个 DSH Headless Worker |
+| `dsh_list_sessions` | 列出 `$DSH_HOME/sessions` 下最近更新的会话记录，便于接管或续聊 |
+| `dsh_list_plugins` | 查看指定 profile（如 `desktop`、`web`、`headless`）已安装的 DSH 插件和 bundle |
+| `dsh_manage_plugins` | 为指定 profile 安装（`add`）或卸载（`remove`）DeepSeek Harness 社区插件 |
 
-## Example Prompts in Antigravity
+## 在 Antigravity 中的使用示例
 
-- `"Check my local DeepSeek Harness status and list installed desktop plugins."`
-- `"/deepseek-harness Have DeepSeek Harness perform a read-only security audit of src/ and report file:line findings."`
-- `"Delegate writing unit tests for src/parser.ts to DeepSeek Harness in workspace-write mode, then inspect its diff and steer follow-up fixes in the same session."`
-- `"Split auditing auth/, db/, and api/ across 3 parallel DeepSeek Harness workers and synthesize one report."`
+安装后，直接在 Antigravity 对话框输入自然语言，或通过 `/deepseek-harness` 显式唤起：
 
-## Standalone CLI Usage
+- 「帮我检查本地 DeepSeek Harness 环境和已安装的桌面端插件」
+- 「`/deepseek-harness` 让 DeepSeek Harness 用只读模式审查当前项目的 `src/` 目录，输出安全风险清单」
+- 「让 DeepSeek Harness 在 `workspace-write` 模式下给 `parser.ts` 补齐单元测试；完成后你帮我检查代码改动，有问题就在同一个 `sessionId` 里让它返工」
+- 「把 `auth/`、`db/`、`api/` 三个模块的审计并行派发给 3 个 DeepSeek Harness Worker，最后汇总给我」
 
-```powershell
-# Inspect environment
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dsh-bridge.ps1 status
-
-# Dispatch a read-only task
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dsh-bridge.ps1 run `
-  --cwd "C:\path\to\repo" `
-  --permission-mode read-only `
-  --task "Summarize the architecture of this repository."
-
-# Resume the returned session
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dsh-bridge.ps1 run `
-  --cwd "C:\path\to\repo" `
-  --session-id "session-xxxx" `
-  --permission-mode workspace-write `
-  --task "Now add unit tests for the config loader."
-```
-
-## Development & Tests
+## 运行单元测试
 
 ```bash
 node --test tests/dsh-core.test.mjs
 ```
 
-## Security Notes
+## 安全提示
 
-- Always prefer `read-only` for audits/reviews and `workspace-write` for coding.
-- Only use `danger-full-access` when explicitly approved by the user.
-- Never run parallel `workspace-write` workers against overlapping files.
+- 审查与分析类任务默认使用 `read-only`；编码修改类任务使用 `workspace-write`。
+- 仅在明确知情并确认时才使用 `danger-full-access`。
+- 并发调度多个 `workspace-write` Worker 时，务必保证它们负责互不重叠的目录或文件。
 
-## License
+## 开源协议
 
 [MIT](./LICENSE)

@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 $ItemsToCopy = @(
     'plugin.json',
     'README.md',
-    'README.zh-CN.md',
+    'README.en.md',
     'LICENSE',
     'mcp_config.json',
     'assets',
