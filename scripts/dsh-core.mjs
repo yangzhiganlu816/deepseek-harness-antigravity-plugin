@@ -51,13 +51,56 @@ export function getJobsRoot(explicitRoot) {
 
 /**
  * Atomically write JSON via temp file + rename to prevent partial reads.
+ * Retries transient Windows EPERM/EBUSY lock errors when a reader inspects the file concurrently.
  */
 export function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
+  const serialized = JSON.stringify(data, null, 2);
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(err?.code)) {
+        break;
+      }
+      // Short synchronous backoff using Atomics.wait
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+    }
+  }
+
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore cleanup failure
+  }
+  if (lastErr && process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(lastErr?.code)) {
+    fs.writeFileSync(filePath, serialized, 'utf8');
+    return;
+  }
+  throw lastErr;
+}
+
+export function validateProfileName(profile) {
+  const clean = String(profile || '').trim();
+  if (!clean || !/^[a-zA-Z0-9._-]+$/.test(clean) || clean === '.' || clean === '..') {
+    throw new Error(`Invalid profile name: "${profile}"`);
+  }
+  return clean;
+}
+
+export function validatePackageSpec(pkg) {
+  const clean = String(pkg || '').trim();
+  if (!clean || clean.startsWith('-') || /[\s\r\n\0]/.test(clean)) {
+    throw new Error(`Invalid package specifier: "${pkg}"`);
+  }
+  return clean;
 }
 
 function isExistingFile(p) {
@@ -245,7 +288,7 @@ export function buildOverridePatchYaml({ provider, model, reasoningEffort } = {}
  * Build CLI arguments for `dsh --profile <profile> ...`.
  */
 export function buildDshRunArgs(options = {}) {
-  const profile = options.profile || 'headless';
+  const profile = validateProfileName(options.profile || 'headless');
   const args = ['--profile', profile];
 
   if (options.patchPath) {
@@ -451,7 +494,13 @@ export function createDshStreamTracker({ onEvent, onRawLine, maxRecentEvents = 2
         if (evt.sessionId) sessionId = evt.sessionId;
         if (typeof evt.text === 'string') finalText = evt.text;
         if (evt.reason) finalReason = evt.reason;
-        recordMilestone('final', 'final', `Completed (${finalReason?.kind || 'done'})`);
+        recordMilestone(
+          'final',
+          'final',
+          finalReason?.kind === 'error'
+            ? `Error: ${finalReason?.error?.message || 'failed'}`
+            : `Completed (${finalReason?.kind || 'done'})`
+        );
         break;
       default:
         break;
@@ -496,12 +545,26 @@ export function parseDshNdjson(rawStdout) {
 }
 
 /**
- * Spawn `dsh` cleanly on Windows (.cmd requires cmd.exe or shell) and POSIX.
+ * Quote an argument safely for Windows `cmd.exe /d /s /c "..."` with `windowsVerbatimArguments: true`.
+ */
+function quoteWinCmdArg(arg) {
+  const str = String(arg);
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error('Arguments passed to Windows batch launcher cannot contain newlines or NUL bytes.');
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Spawn `dsh` cleanly on Windows (.cmd/.bat requires cmd.exe with verbatim outer quotes so spaces
+ * in both the binary path and arguments are preserved) and POSIX.
  */
 function spawnDsh(binPath, args, spawnOptions = {}) {
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
-    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', binPath, ...args], {
+    const cmdLine = `"${[binPath, ...args].map(quoteWinCmdArg).join(' ')}"`;
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
       ...spawnOptions,
+      windowsVerbatimArguments: true,
       windowsHide: true,
     });
   }
@@ -647,6 +710,7 @@ export async function runDshTask(options = {}) {
     const ok =
       !result.timedOut &&
       result.code === 0 &&
+      parsed.reason?.kind !== 'error' &&
       (parsed.reason?.kind === 'completed' || Boolean(parsed.text));
 
     return {
@@ -693,6 +757,7 @@ export async function runDshBatchTasks(tasks, options = {}) {
   const maxConcurrency = Math.max(1, Math.min(8, Number(options.maxConcurrency || 3)));
   const results = new Array(tasks.length);
   let nextIndex = 0;
+  let completedCount = 0;
 
   async function worker() {
     while (true) {
@@ -721,6 +786,14 @@ export async function runDshBatchTasks(tasks, options = {}) {
           error: err instanceof Error ? err.message : String(err),
         };
       }
+      completedCount += 1;
+      if (typeof options.onTaskDone === 'function') {
+        try {
+          options.onTaskDone(idx, results[idx], completedCount, tasks.length);
+        } catch {
+          // ignore callback errors
+        }
+      }
     }
   }
 
@@ -741,11 +814,12 @@ export async function runDshBatchTasks(tasks, options = {}) {
  * Read installed plugins from a specific DeepSeek Harness profile's package.json.
  */
 export function listProfilePlugins(profile = 'desktop', dshHome = getDshHome()) {
-  const profileDir = path.join(dshHome, 'profiles', profile);
+  const safeProfile = validateProfileName(profile);
+  const profileDir = path.join(dshHome, 'profiles', safeProfile);
   const pkgPath = path.join(profileDir, 'package.json');
   if (!isExistingFile(pkgPath)) {
     return {
-      profile,
+      profile: safeProfile,
       exists: false,
       profileDir,
       dependencies: {},
@@ -754,7 +828,7 @@ export function listProfilePlugins(profile = 'desktop', dshHome = getDshHome()) 
   }
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   return {
-    profile,
+    profile: safeProfile,
     exists: true,
     profileDir,
     dependencies: pkg.dependencies || {},
@@ -889,18 +963,20 @@ export async function manageDshPlugins({
   dshBin,
   timeoutSeconds = 180,
 } = {}) {
+  const safeProfile = validateProfileName(profile);
   if (!['add', 'remove'].includes(action)) {
     throw new Error('`action` must be "add" or "remove".');
   }
   if (!Array.isArray(packages) || packages.length === 0) {
     throw new Error('`packages` must be a non-empty array of package names or specs.');
   }
+  const safePackages = packages.map(validatePackageSpec);
   const resolved = resolveDshBinary(dshBin);
   if (!resolved) {
     throw new Error('Could not locate DeepSeek Harness CLI (`dsh` / `dsh.cmd`).');
   }
 
-  const args = ['plugin', '--profile', profile, action, ...packages.map(String)];
+  const args = ['plugin', '--profile', safeProfile, action, ...safePackages];
   const startedAt = Date.now();
   const timeoutMs = Math.max(10, Number(timeoutSeconds || 180)) * 1000;
 
@@ -915,11 +991,7 @@ export async function manageDshPlugins({
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      killProcessTree(child.pid);
     }, timeoutMs);
 
     child.stdout.setEncoding('utf8');
@@ -1002,6 +1074,7 @@ export function startDshJob(options = {}) {
     );
   }
 
+  const safeProfile = validateProfileName(profile);
   const resolved = resolveDshBinary(dshBin);
   if (!resolved) {
     throw new Error(
@@ -1030,7 +1103,7 @@ export function startDshJob(options = {}) {
     permissionMode,
     approvalPolicy,
     addDirs,
-    profile,
+    profile: safeProfile,
     provider: provider || null,
     model: model || null,
     reasoningEffort: reasoningEffort || null,
@@ -1042,6 +1115,7 @@ export function startDshJob(options = {}) {
   const statusPath = path.join(jobDir, 'status.json');
   const eventsPath = path.join(jobDir, 'events.ndjson');
   const stderrPath = path.join(jobDir, 'stderr.log');
+  const pidPath = path.join(jobDir, 'pid');
 
   writeJsonAtomic(requestPath, requestPayload);
   writeJsonAtomic(statusPath, {
@@ -1051,7 +1125,7 @@ export function startDshJob(options = {}) {
     startedAt,
     updatedAt: startedAt,
     cwd: workDir,
-    profile,
+    profile: safeProfile,
     permissionMode,
     sessionId: sessionId || null,
     turns: 0,
@@ -1079,6 +1153,9 @@ export function startDshJob(options = {}) {
     stdio: 'ignore',
     windowsHide: true,
   });
+  if (child.pid) {
+    fs.writeFileSync(pidPath, String(child.pid), 'utf8');
+  }
   child.unref();
 
   return {
@@ -1088,12 +1165,22 @@ export function startDshJob(options = {}) {
     pid: child.pid,
     startedAt,
     cwd: workDir,
-    profile,
+    profile: safeProfile,
     permissionMode,
     jobDir,
     statusFile: statusPath,
     eventsFile: eventsPath,
   };
+}
+
+function readJobPid(jobDir, statusData) {
+  if (statusData?.pid && Number.isInteger(statusData.pid)) return statusData.pid;
+  const pidPath = path.join(jobDir, 'pid');
+  if (isExistingFile(pidPath)) {
+    const parsed = Number(fs.readFileSync(pidPath, 'utf8').trim());
+    if (Number.isInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
 }
 
 /**
@@ -1110,6 +1197,7 @@ export function getDshJobStatus({
   const jobDir = path.join(root, cleanId);
   const statusPath = path.join(jobDir, 'status.json');
   const eventsPath = path.join(jobDir, 'events.ndjson');
+  const outputPath = path.join(jobDir, 'output.txt');
 
   if (!isExistingFile(statusPath)) {
     return {
@@ -1120,12 +1208,13 @@ export function getDshJobStatus({
   }
 
   const statusData = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+  const pid = readJobPid(jobDir, statusData);
 
   // Detect unexpected worker termination after startup grace period.
   if (
     (statusData.status === 'running' || statusData.status === 'starting') &&
-    statusData.pid &&
-    !isPidAlive(statusData.pid) &&
+    pid &&
+    !isPidAlive(pid) &&
     Date.now() - Date.parse(statusData.startedAt || 0) > 2500
   ) {
     statusData.status = 'exited_unexpectedly';
@@ -1149,13 +1238,18 @@ export function getDshJobStatus({
     statusData.status
   );
 
+  const ok =
+    statusData.status === 'completed'
+      ? Boolean(statusData.ok)
+      : statusData.status === 'running' || statusData.status === 'starting';
+
   const response = {
-    ok: statusData.status === 'completed' ? Boolean(statusData.ok) : statusData.status !== 'failed' && statusData.status !== 'exited_unexpectedly',
+    ok,
     jobId: cleanId,
     status: statusData.status,
     isTerminal,
     phase: statusData.phase || null,
-    pid: statusData.pid || null,
+    pid,
     elapsedMs,
     startedAt: statusData.startedAt || null,
     updatedAt: statusData.updatedAt || null,
@@ -1176,6 +1270,8 @@ export function getDshJobStatus({
   if (isTerminal || includeFullText) {
     if (typeof statusData.text === 'string') {
       response.text = statusData.text;
+    } else if (includeFullText && isExistingFile(outputPath)) {
+      response.text = fs.readFileSync(outputPath, 'utf8');
     }
     if (Array.isArray(statusData.toolCalls)) {
       response.toolCalls = statusData.toolCalls;
@@ -1246,7 +1342,8 @@ export function listDshJobs({ limit = 20, statusFilter = '', jobsRoot } = {}) {
 export function cancelDshJob({ jobId, jobsRoot } = {}) {
   const cleanId = validateJobId(jobId);
   const root = getJobsRoot(jobsRoot);
-  const statusPath = path.join(root, cleanId, 'status.json');
+  const jobDir = path.join(root, cleanId);
+  const statusPath = path.join(jobDir, 'status.json');
   if (!isExistingFile(statusPath)) {
     return {
       ok: false,
@@ -1257,9 +1354,10 @@ export function cancelDshJob({ jobId, jobsRoot } = {}) {
 
   const statusData = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
   const wasRunning = statusData.status === 'running' || statusData.status === 'starting';
+  const pid = readJobPid(jobDir, statusData);
 
-  if (wasRunning && statusData.pid) {
-    killProcessTree(statusData.pid);
+  if (wasRunning && pid) {
+    killProcessTree(pid);
   }
 
   const updated = {

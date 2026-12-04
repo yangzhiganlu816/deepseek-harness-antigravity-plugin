@@ -17,8 +17,11 @@ for item in plugin.json README.md README.en.md LICENSE mcp_config.json assets sc
   fi
 done
 
+rm -f "${TARGET_DIR}/README.zh-CN.md"
+
 chmod +x "${TARGET_DIR}/scripts/dsh-bridge.sh" \
          "${TARGET_DIR}/scripts/dsh-bridge.mjs" \
+         "${TARGET_DIR}/scripts/dsh-job-worker.mjs" \
          "${TARGET_DIR}/scripts/mcp-server.mjs" || true
 
 if ! command -v node >/dev/null 2>&1 && command -v agy-node >/dev/null 2>&1; then

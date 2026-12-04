@@ -54,7 +54,16 @@ When using `dsh_batch_tasks` or `dsh-bridge batch`:
 - Keep `maxConcurrency` between `2` and `4` to avoid API rate limits.
 - Only use `workspace-write` in parallel when subtasks own strictly disjoint directories.
 
-## 4. Managing DeepSeek Harness Plugins
+## 4. Async Background Jobs & Live Streaming Progress
+
+For medium-to-long coding or testing tasks where you want real-time visibility across Antigravity Desktop, Web, and Mobile surfaces:
+
+1. **Launch asynchronously**: Call `dsh_start_task` (returns `{ jobId, statusFile, eventsFile, pid }` immediately).
+2. **Monitor live telemetry**: Call `dsh_get_task({ jobId })` periodically to inspect `phase`, `currentTool`, `recentEvents`, `textPreview`, and running `usage.totalTokens`, while updating Antigravity's `update_focus` / `update_steps`.
+3. **Cancel if off-track**: Call `dsh_cancel_task({ jobId })` to cleanly stop the worker process tree.
+4. **Steer via `sessionId`**: Once `isTerminal: true`, inspect the workspace diff and use the returned `sessionId` to resume if follow-up fixes are needed.
+
+## 5. Managing DeepSeek Harness Plugins
 
 To inspect or install community DSH plugins (such as `dshmarket`, `dsh-better-sidebar`, `dsh-mnemon`, `dsh-quick-compact`, `@liustack/modlens`) into the user's Desktop or Web profile:
 
@@ -62,7 +71,7 @@ To inspect or install community DSH plugins (such as `dshmarket`, `dsh-better-si
 - Install: `dsh_manage_plugins` with `{ "profile": "desktop", "action": "add", "packages": ["dshmarket"] }`
 - Always remind the user to restart DeepSeek Harness Desktop after modifying the `desktop` profile.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Cause & Fix |
 | --- | --- |

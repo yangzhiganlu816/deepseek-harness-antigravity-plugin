@@ -45,7 +45,7 @@ Local DeepSeek Harness Runtime (Executor / Parallel Workers)
 | Component | Path | Purpose |
 | --- | --- | --- |
 | **Manifest** | `plugin.json` | Antigravity v1 plugin manifest with starter prompts and SVG logo. |
-| **MCP Server** | `mcp_config.json` + `scripts/mcp-server.mjs` | Zero-dep JSON-RPC 2.0 Stdio MCP server exposing 6 `dsh_*` tools. |
+| **MCP Server** | `mcp_config.json` + `scripts/mcp-server.mjs` | Zero-dep JSON-RPC 2.0 Stdio MCP server exposing 10 `dsh_*` tools with live progress notifications. |
 | **Skill** | `skills/deepseek-harness/SKILL.md` | Teaches Antigravity how to plan, delegate, supervise, and verify DSH tasks (`/deepseek-harness`). |
 | **Subagent** | `agents/deepseek-harness-operator.md` | Dedicated operator agent for managing DSH delegations in the background or as a primary agent. |
 | **Rules** | `rules/AGENTS.md` | Always-on safety guardrails (least-privilege permission modes, mandatory diff verification). |

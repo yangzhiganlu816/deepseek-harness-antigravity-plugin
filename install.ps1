@@ -42,6 +42,14 @@ foreach ($item in $ItemsToCopy) {
     }
 }
 
+# Remove obsolete files left over from earlier plugin versions
+foreach ($obsolete in @('README.zh-CN.md')) {
+    $obsPath = Join-Path $TargetDir $obsolete
+    if (Test-Path -LiteralPath $obsPath) {
+        Remove-Item -LiteralPath $obsPath -Recurse -Force
+    }
+}
+
 # Resolve the best Node.js runtime available for mcp_config.json
 $NodeCmd = $null
 if (Get-Command node -ErrorAction SilentlyContinue) {

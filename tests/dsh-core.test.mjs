@@ -14,7 +14,10 @@ import {
   listDshSessions,
   listProfilePlugins,
   parseDshNdjson,
+  runDshTask,
   startDshJob,
+  validatePackageSpec,
+  validateProfileName,
 } from '../scripts/dsh-core.mjs';
 import { handleJsonRpcMessage, TOOLS } from '../scripts/mcp-server.mjs';
 
@@ -345,6 +348,97 @@ test('Async background job lifecycle: startDshJob, getDshJobStatus, listDshJobs,
     const cancelled = cancelDshJob({ jobId: hangJob.jobId, jobsRoot });
     assert.equal(cancelled.ok, true);
     assert.equal(cancelled.status, 'cancelled');
+
+    const cancelledStatus = getDshJobStatus({ jobId: hangJob.jobId, jobsRoot });
+    assert.equal(cancelledStatus.status, 'cancelled');
+    assert.equal(cancelledStatus.ok, false);
+    assert.equal(cancelledStatus.isTerminal, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: paths with spaces in both dsh binary and addDirs execute cleanly on Windows/POSIX', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'DeepSeek Harness Test '));
+  const extraDir = path.join(tmpDir, 'Extra Dir (1)');
+  fs.mkdirSync(extraDir, { recursive: true });
+  try {
+    const spacedBin = createMockDshBinary(tmpDir, { delayMs: 20 });
+    const res = await runDshTask({
+      task: 'SPACED_OK',
+      cwd: tmpDir,
+      permissionMode: 'workspace-write',
+      addDirs: [extraDir],
+      dshBin: spacedBin,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.text, 'MOCK_OK:SPACED_OK');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: error reason with partial text marks ok=false and formats error milestone cleanly', () => {
+  const sample = [
+    JSON.stringify({ type: 'session', sessionId: 'session-err-1', cwd: '/repo' }),
+    JSON.stringify({ type: 'text', text: 'partial output before quota error' }),
+    JSON.stringify({
+      type: 'final',
+      sessionId: 'session-err-1',
+      reason: { kind: 'error', error: { message: 'Insufficient Balance', code: 'QUOTA', status: 402 } },
+      text: 'partial output before quota error',
+    }),
+  ].join('\n');
+
+  const parsed = parseDshNdjson(sample);
+  assert.equal(parsed.reason.kind, 'error');
+  assert.ok(parsed.recentEvents.some((e) => e.summary.includes('Error: Insufficient Balance')));
+});
+
+test('Regression: profile and package validation reject traversal and flag injection', () => {
+  assert.equal(validateProfileName('desktop'), 'desktop');
+  assert.throws(() => validateProfileName('../etc'), /Invalid profile name/);
+  assert.throws(() => validateProfileName('..'), /Invalid profile name/);
+  assert.throws(() => listProfilePlugins('../../secrets'), /Invalid profile name/);
+
+  assert.equal(validatePackageSpec('@liustack/modlens'), '@liustack/modlens');
+  assert.equal(validatePackageSpec('github:omdsh-dev/dsh-mnemon'), 'github:omdsh-dev/dsh-mnemon');
+  assert.throws(() => validatePackageSpec('--ignore-scripts'), /Invalid package specifier/);
+  assert.throws(() => validatePackageSpec('pkg with space'), /Invalid package specifier/);
+});
+
+test('Regression: MCP dsh_batch_tasks emits per-task notifications/progress', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-batch-prog-'));
+  try {
+    const mockBin = createMockDshBinary(tmpDir, { delayMs: 30 });
+    const notifications = [];
+    const resp = await handleJsonRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'tools/call',
+        params: {
+          name: 'dsh_batch_tasks',
+          _meta: { progressToken: 'batch-99' },
+          arguments: {
+            cwd: tmpDir,
+            dshBin: mockBin,
+            maxConcurrency: 2,
+            tasks: [
+              { id: 'sub-1', task: 'ONE', permissionMode: 'read-only' },
+              { id: 'sub-2', task: 'TWO', permissionMode: 'read-only' },
+            ],
+          },
+        },
+      },
+      { notify: (method, params) => notifications.push({ method, params }) }
+    );
+    assert.equal(resp.result.isError, false);
+    const body = JSON.parse(resp.result.content[0].text);
+    assert.equal(body.succeeded, 2);
+    const prog = notifications.filter((n) => n.method === 'notifications/progress');
+    assert.equal(prog.length, 2);
+    assert.equal(prog[1].params.total, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -6,7 +6,9 @@
  * Implements JSON-RPC 2.0 over newline-delimited stdio (MCP 2024-11-05 / 2025-03-26).
  */
 
+import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import {
   cancelDshJob,
   getDshJobStatus,
@@ -22,7 +24,7 @@ import {
 
 const SERVER_INFO = {
   name: 'deepseek-harness-commander',
-  version: '0.2.0',
+  version: '0.2.1',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -402,7 +404,26 @@ export async function handleToolCall(name, args = {}, context = {}) {
       });
     }
     case 'dsh_batch_tasks':
-      return await runDshBatchTasks(args.tasks, args);
+      return await runDshBatchTasks(args.tasks, {
+        ...args,
+        onTaskDone: (_idx, taskResult, completedCount, total) => {
+          if (typeof notify !== 'function') return;
+          const message = `Batch ${completedCount}/${total}: ${taskResult.id} ${taskResult.ok ? 'succeeded' : 'failed'}`;
+          if (progressToken !== undefined && progressToken !== null) {
+            notify('notifications/progress', {
+              progressToken,
+              progress: completedCount,
+              total,
+              message,
+            });
+          }
+          notify('notifications/message', {
+            level: 'info',
+            logger: SERVER_INFO.name,
+            data: { completedCount, total, taskId: taskResult.id, ok: taskResult.ok, message },
+          });
+        },
+      });
     case 'dsh_start_task':
       return startDshJob(args);
     case 'dsh_get_task':
@@ -541,37 +562,42 @@ function startStdioServer() {
   });
 
   rl.on('line', async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed;
     try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      process.stdout.write(
-        `${JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error' },
-        })}\n`
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error' },
+          })}\n`
+        );
+        return;
+      }
+
+      const notify = (method, params) => {
+        process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+      };
+
+      const response = await handleJsonRpcMessage(parsed, { notify });
+      if (response !== null) {
+        process.stdout.write(`${JSON.stringify(response)}\n`);
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[deepseek-harness-commander] unhandled line error: ${err instanceof Error ? err.message : String(err)}\n`
       );
-      return;
-    }
-
-    const notify = (method, params) => {
-      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
-    };
-
-    const response = await handleJsonRpcMessage(parsed, { notify });
-    if (response !== null) {
-      process.stdout.write(`${JSON.stringify(response)}\n`);
     }
   });
 }
 
 // Start server only when executed directly (allows unit testing via import).
 const isMain =
-  process.argv[1] &&
-  import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMain) {
   startStdioServer();

@@ -19,6 +19,7 @@ async function main() {
   const statusPath = path.join(jobDir, 'status.json');
   const eventsPath = path.join(jobDir, 'events.ndjson');
   const stderrPath = path.join(jobDir, 'stderr.log');
+  const outputPath = path.join(jobDir, 'output.txt');
 
   const request = JSON.parse(fs.readFileSync(requestPath, 'utf8'));
   const jobId = request.jobId || path.basename(jobDir);
@@ -80,6 +81,9 @@ async function main() {
           return;
         }
         lastFlushMs = now;
+        if (snapshot.text) {
+          fs.writeFileSync(outputPath, snapshot.text, 'utf8');
+        }
         updateStatus({
           status: 'running',
           phase: snapshot.phase,
