@@ -8,17 +8,21 @@
 
 import readline from 'node:readline';
 import {
+  cancelDshJob,
+  getDshJobStatus,
   inspectDshStatus,
+  listDshJobs,
   listDshSessions,
   listProfilePlugins,
   manageDshPlugins,
   runDshBatchTasks,
   runDshTask,
+  startDshJob,
 } from './dsh-core.mjs';
 
 const SERVER_INFO = {
   name: 'deepseek-harness-commander',
-  version: '0.1.0',
+  version: '0.2.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -243,16 +247,170 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dsh_start_task',
+    description:
+      'Start a DeepSeek Harness task asynchronously in a detached background worker and return a jobId immediately. Use this for medium/long tasks so Antigravity can monitor live streaming progress via dsh_get_task and update the UI in real time.',
+    inputSchema: {
+      type: 'object',
+      required: ['task'],
+      properties: {
+        task: { type: 'string', description: 'Actionable prompt for DeepSeek Harness.' },
+        cwd: { type: 'string', description: 'Absolute path to the workspace directory.' },
+        sessionId: { type: 'string', description: 'Optional existing sessionId to resume.' },
+        permissionMode: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          default: 'workspace-write',
+        },
+        approvalPolicy: {
+          type: 'string',
+          enum: ['never', 'ask'],
+          default: 'never',
+        },
+        addDirs: { type: 'array', items: { type: 'string' } },
+        profile: { type: 'string', default: 'headless' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        reasoningEffort: { type: 'string' },
+        timeoutSeconds: { type: 'number', default: 600 },
+        dshBin: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_get_task',
+    description:
+      'Inspect live streaming progress, current phase/tool, recent NDJSON events, token usage, and output of an asynchronous job started by dsh_start_task.',
+    inputSchema: {
+      type: 'object',
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Job ID returned by dsh_start_task.' },
+        tailEvents: {
+          type: 'number',
+          default: 15,
+          description: 'Number of most recent milestone events to include (0-50).',
+        },
+        includeFullText: {
+          type: 'boolean',
+          default: false,
+          description: 'Include full accumulated response text even while still running.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_list_tasks',
+    description:
+      'List active and recent asynchronous DeepSeek Harness background jobs sorted by most recently updated.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', default: 20, description: 'Maximum jobs to return (1-100).' },
+        statusFilter: {
+          type: 'string',
+          description: 'Optional filter: running | completed | failed | cancelled | timed_out.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cancel_task',
+    description:
+      'Cancel a running asynchronous DeepSeek Harness background job and terminate its process tree.',
+    inputSchema: {
+      type: 'object',
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Job ID to cancel.' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
-export async function handleToolCall(name, args = {}) {
+function formatEventMessage(evt, snapshot) {
+  if (evt.type === 'session') return `DSH session ${snapshot.sessionId || ''}`.trim();
+  if (evt.type === 'tool_call' || evt.type === 'tool_use') {
+    return `DSH calling tool: ${evt.name || evt.tool || 'unknown'}`;
+  }
+  if (evt.type === 'tool_result') {
+    const ok = evt.ok ?? !evt.isError;
+    return `DSH tool ${evt.name || evt.tool || 'result'} ${ok ? 'ok' : 'failed'}`;
+  }
+  if (evt.type === 'status') {
+    if (evt.phase === 'step_end') {
+      return `DSH step ${evt.step ?? snapshot.steps} done (${snapshot.usage.totalTokens} tokens)`;
+    }
+    return `DSH ${evt.phase || 'working'} (turn ${snapshot.turns || 1}, step ${snapshot.steps || 0})`;
+  }
+  if (evt.type === 'final') return `DSH finished (${snapshot.reason?.kind || 'completed'})`;
+  return `DSH streaming (${snapshot.text.length} chars)`;
+}
+
+export async function handleToolCall(name, args = {}, context = {}) {
+  const { progressToken = null, notify = null } = context;
+
   switch (name) {
     case 'dsh_status':
       return inspectDshStatus(args.dshBin);
-    case 'dsh_run_task':
-      return await runDshTask(args);
+    case 'dsh_run_task': {
+      let progressStep = 0;
+      let lastDeltaNotifyMs = 0;
+      return await runDshTask({
+        ...args,
+        onEvent: (evt, snapshot) => {
+          if (typeof notify !== 'function') return;
+          const isMilestone =
+            evt.type === 'session' ||
+            evt.type === 'status' ||
+            evt.type === 'tool_call' ||
+            evt.type === 'tool_use' ||
+            evt.type === 'tool_result' ||
+            evt.type === 'final';
+          const now = Date.now();
+          if (!isMilestone && now - lastDeltaNotifyMs < 1000) return;
+          if (!isMilestone) lastDeltaNotifyMs = now;
+
+          progressStep += 1;
+          const message = formatEventMessage(evt, snapshot);
+          if (progressToken !== undefined && progressToken !== null) {
+            notify('notifications/progress', {
+              progressToken,
+              progress: progressStep,
+              message,
+            });
+          }
+          notify('notifications/message', {
+            level: 'info',
+            logger: SERVER_INFO.name,
+            data: {
+              phase: snapshot.phase,
+              sessionId: snapshot.sessionId,
+              turns: snapshot.turns,
+              steps: snapshot.steps,
+              currentTool: snapshot.currentTool,
+              usage: snapshot.usage,
+              message,
+            },
+          });
+        },
+      });
+    }
     case 'dsh_batch_tasks':
       return await runDshBatchTasks(args.tasks, args);
+    case 'dsh_start_task':
+      return startDshJob(args);
+    case 'dsh_get_task':
+      return getDshJobStatus(args);
+    case 'dsh_list_tasks':
+      return listDshJobs(args);
+    case 'dsh_cancel_task':
+      return cancelDshJob(args);
     case 'dsh_list_sessions':
       return listDshSessions({
         limit: args.limit,
@@ -267,7 +425,8 @@ export async function handleToolCall(name, args = {}) {
   }
 }
 
-export async function handleJsonRpcMessage(msg) {
+export async function handleJsonRpcMessage(msg, options = {}) {
+  const { notify = null } = options;
   if (!msg || typeof msg !== 'object') {
     return {
       jsonrpc: '2.0',
@@ -296,6 +455,7 @@ export async function handleJsonRpcMessage(msg) {
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
+            logging: {},
           },
           serverInfo: SERVER_INFO,
         },
@@ -317,8 +477,12 @@ export async function handleJsonRpcMessage(msg) {
     if (method === 'tools/call') {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
+      const progressToken = params?._meta?.progressToken ?? null;
       try {
-        const result = await handleToolCall(toolName, toolArgs);
+        const result = await handleToolCall(toolName, toolArgs, {
+          progressToken,
+          notify,
+        });
         return {
           jsonrpc: '2.0',
           id,
@@ -393,7 +557,11 @@ function startStdioServer() {
       return;
     }
 
-    const response = await handleJsonRpcMessage(parsed);
+    const notify = (method, params) => {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    };
+
+    const response = await handleJsonRpcMessage(parsed, { notify });
     if (response !== null) {
       process.stdout.write(`${JSON.stringify(response)}\n`);
     }

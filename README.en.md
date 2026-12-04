@@ -19,9 +19,10 @@
 Let **Antigravity** act as the **architect, planner, and reviewer**, while delegating heavy coding, codebase audits, parallel subtasks, and plugin management to your local **DeepSeek Harness (`dsh`)** runtime.
 
 - **Zero external dependencies**: Pure Node.js (`>= 20`) built-ins — no `npm install` required.
-- **Dual transport**: Ships a native **Stdio MCP Server** (`dsh_status`, `dsh_run_task`, `dsh_batch_tasks`, `dsh_list_sessions`, `dsh_list_plugins`, `dsh_manage_plugins`) **and** a **Skill + cross-platform CLI bridge** (`dsh-bridge.ps1` / `dsh-bridge.sh` / `dsh-bridge.mjs`).
+- **Dual transport**: Ships a native **Stdio MCP Server** (`dsh_status`, `dsh_run_task`, `dsh_start_task`, `dsh_get_task`, `dsh_list_tasks`, `dsh_cancel_task`, `dsh_batch_tasks`, `dsh_list_sessions`, `dsh_list_plugins`, `dsh_manage_plugins`) **and** a **Skill + cross-platform CLI bridge** (`dsh-bridge.ps1` / `dsh-bridge.sh` / `dsh-bridge.mjs`).
+- **Async background jobs & live streaming progress**: Streams `dsh --profile headless --json` NDJSON events line-by-line into `events.ndjson` and atomic `status.json`, emits MCP `notifications/progress` & `notifications/message` updates, and supports `dsh_start_task` / `dsh_get_task` / `dsh_cancel_task` so Antigravity Desktop, Web, and Mobile sessions reflect live execution progress.
 - **Automatic `dsh` & runtime discovery**: Automatically locates `dsh` / `dsh.cmd` via `DSH_BIN`, `PATH`, Windows Registry (`HKCU\Software\DeepSeekHarness\Command`), Desktop shortcuts, and standard macOS/Linux paths — and falls back to `agy-node` or DeepSeek Harness's bundled `node.exe` when global Node.js is not on `PATH`.
-- **Stateful multi-turn supervision**: Parses `dsh --profile headless --json` NDJSON streams, returns `sessionId`, `toolCalls`, and token `usage`, and resumes sessions with `--session-id` for iterative fixes.
+- **Stateful multi-turn supervision**: Returns `sessionId`, `toolCalls`, and token `usage`, and resumes sessions with `--session-id` for iterative fixes.
 - **Parallel fan-out**: Run multiple independent DeepSeek Harness headless workers concurrently with bounded parallelism.
 - **Dynamic model overrides**: Inject temporary Cordis `--patch` YAML overlays (`provider`, `model`, `reasoningEffort`) per task without mutating your permanent profile config.
 - **Safety guardrails**: Includes always-on plugin rules (`rules/AGENTS.md`) and a dedicated `deepseek-harness-operator` subagent.
@@ -88,7 +89,11 @@ Copy this repository folder into `~/.gemini/config/plugins/deepseek-harness` (gl
 | Tool | Description |
 | --- | --- |
 | `dsh_status` | Detect `dsh` CLI path, Desktop version, `$DSH_HOME`, credentials status, and profiles. |
-| `dsh_run_task` | Execute a headless task (`task`, `cwd`, `sessionId`, `permissionMode`, `approvalPolicy`, `addDirs`, `provider`, `model`, `reasoningEffort`, `timeoutSeconds`). |
+| `dsh_run_task` | Execute a headless task synchronously (emitting live MCP `notifications/progress` & logging events) or resume via `sessionId`. |
+| `dsh_start_task` | Launch an asynchronous detached background worker and return `jobId` + `statusFile` / `eventsFile` immediately. |
+| `dsh_get_task` | Poll live phase, `currentTool`, recent milestone events, text preview, and token usage for a running or finished job. |
+| `dsh_list_tasks` | List active and recent asynchronous jobs. |
+| `dsh_cancel_task` | Cancel a running asynchronous job and terminate its process tree. |
 | `dsh_batch_tasks` | Run multiple independent tasks concurrently (`tasks[]`, `maxConcurrency`). |
 | `dsh_list_sessions` | List recent persisted sessions under `$DSH_HOME/sessions`. |
 | `dsh_list_plugins` | Inspect installed plugins and bundles in any DSH profile (`desktop`, `web`, `headless`). |

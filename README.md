@@ -22,10 +22,13 @@
 
 - **零外部依赖**：纯 Node.js（`>= 20`）内置模块实现，克隆即可使用，无需 `npm install`。
 - **双通道驱动（MCP 优先 + CLI 兜底）**：
-  - 内置标准 **Stdio MCP Server**，暴露 6 个结构化工具（`dsh_status`、`dsh_run_task`、`dsh_batch_tasks`、`dsh_list_sessions`、`dsh_list_plugins`、`dsh_manage_plugins`）。
+  - 内置标准 **Stdio MCP Server**，暴露 10 个结构化工具（`dsh_status`、`dsh_run_task`、`dsh_start_task`、`dsh_get_task`、`dsh_list_tasks`、`dsh_cancel_task`、`dsh_batch_tasks`、`dsh_list_sessions`、`dsh_list_plugins`、`dsh_manage_plugins`）。
   - 同时附带 **Skill (`/deepseek-harness`) + 跨平台 CLI 桥接脚本**（`dsh-bridge.ps1` / `dsh-bridge.sh` / `dsh-bridge.mjs`），即使未挂载 MCP 也能直接运行。
+- **异步后台守护与实时流式进度监测**：
+  - 实时按行消费 `dsh --profile headless --json` 的 NDJSON 事件流，写入持久化 `events.ndjson` 与原子更新的 `status.json`，同时向 MCP 客户端推送 `notifications/progress` 与 `notifications/message`。
+  - 支持 `dsh_start_task` 秒级派发、`dsh_get_task` 随时查看当前阶段/正在调用的工具/近期事件/Token 消耗，以及 `dsh_cancel_task` 中途中止；配合 Antigravity 实时状态同步，桌面端、网页端与手机端会话界面均可同步看到最新进展（注：本地 `dsh` 进程需由连接本机的会话或桥接触发，纯云端隔离容器无法直接访问本机二进制）。
 - **自动环境探测**：自动按 `DSH_BIN` → `PATH` → Windows 注册表（`HKCU\Software\DeepSeekHarness\Command`）→ 桌面快捷方式 → 常见安装路径查找 `dsh` / `dsh.cmd`；Windows 下未装全局 Node.js 时也能自动回退到 `agy-node` 或 DeepSeek Harness 内置的 `node.exe`。
-- **有状态多轮续聊**：解析 `dsh --profile headless --json` 的 NDJSON 事件流，提取 `sessionId`、文本输出、工具调用记录与 Token 统计，并支持传回 `sessionId` 在同一会话中持续指挥返工。
+- **有状态多轮续聊**：提取 `sessionId`、文本输出、工具调用记录与 Token 统计，并支持传回 `sessionId` 在同一会话中持续指挥返工。
 - **并发多 Worker 调度**：通过 `dsh_batch_tasks` 将互不冲突的子任务并发派发给多个 DeepSeek Harness Headless Worker 并汇总结果。
 - **单次任务动态覆盖模型**：通过临时 `--patch` YAML 覆盖 `provider`、`model`、`reasoningEffort`，执行完自动清理，不污染原有配置。
 - **安全护栏与专用子代理**：内置 `rules/AGENTS.md`（最小权限原则、强制验收文件改动）与 `agents/deepseek-harness-operator.md` 专用调度子代理。
@@ -81,7 +84,11 @@ bash ./install.sh
 | 工具名 | 作用 |
 | --- | --- |
 | `dsh_status` | 检查本机 `dsh` CLI 路径、桌面版版本、`$DSH_HOME`、凭据状态和已有 profile |
-| `dsh_run_task` | 向 DeepSeek Harness 派发单个任务或携带 `sessionId` 继续上一轮对话（支持权限预设、额外目录授权、临时模型覆盖与超时控制） |
+| `dsh_run_task` | 同步执行单个任务（执行过程中实时发出 MCP `notifications/progress` 与日志通知）或携带 `sessionId` 继续上一轮对话 |
+| `dsh_start_task` | 异步后台启动任务，立即返回 `jobId` 与实时状态/事件文件路径 |
+| `dsh_get_task` | 查询后台任务的实时流式进展（当前阶段、`currentTool`、近期事件流、输出预览与 Token 消耗） |
+| `dsh_list_tasks` | 列出正在运行或近期完成的异步后台任务 |
+| `dsh_cancel_task` | 中途中止正在运行的后台任务及其子进程树 |
 | `dsh_batch_tasks` | 将多个独立子任务按并发上限（`maxConcurrency`）并行派发给多个 DSH Headless Worker |
 | `dsh_list_sessions` | 列出 `$DSH_HOME/sessions` 下最近更新的会话记录，便于接管或续聊 |
 | `dsh_list_plugins` | 查看指定 profile（如 `desktop`、`web`、`headless`）已安装的 DSH 插件和 bundle |

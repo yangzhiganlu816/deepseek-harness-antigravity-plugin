@@ -16,7 +16,8 @@ Use this skill whenever the user wants Antigravity to act as the **architect / c
 ### Option A: Bundled MCP Tools (Preferred)
 When the `deepseek-harness` plugin's MCP server (`commander`) is active, invoke its structured tools directly:
 - `dsh_status` — Verify local `dsh` path, version, credentials, and profiles.
-- `dsh_run_task` — Run a single task or resume an existing session (`sessionId`).
+- `dsh_run_task` — Run a single short/medium task synchronously (emits real-time MCP `notifications/progress` & `notifications/message` stream events) or resume an existing session (`sessionId`).
+- `dsh_start_task` / `dsh_get_task` / `dsh_list_tasks` / `dsh_cancel_task` — **Async background mode with live streaming telemetry**: start a detached worker immediately, poll live `phase`, `currentTool`, `recentEvents`, `textPreview`, and token `usage` while updating Antigravity's `update_focus` / `update_steps` so Desktop, Web, and Mobile UIs reflect real-time progress, or cancel mid-flight.
 - `dsh_batch_tasks` — Fan out multiple independent subtasks concurrently.
 - `dsh_list_sessions` — Find recent DSH sessions to resume.
 - `dsh_list_plugins` / `dsh_manage_plugins` — Inspect, install, or remove DSH plugins.
@@ -26,12 +27,14 @@ If MCP tools are unavailable (for example, when using this skill standalone or b
 - **Windows (PowerShell)**:
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "<plugin-root>/scripts/dsh-bridge.ps1" status
-  powershell -NoProfile -ExecutionPolicy Bypass -File "<plugin-root>/scripts/dsh-bridge.ps1" run --cwd "<workspace>" --permission-mode workspace-write --task "<prompt>"
+  powershell -NoProfile -ExecutionPolicy Bypass -File "<plugin-root>/scripts/dsh-bridge.ps1" start --cwd "<workspace>" --permission-mode workspace-write --task "<prompt>"
+  powershell -NoProfile -ExecutionPolicy Bypass -File "<plugin-root>/scripts/dsh-bridge.ps1" job --job-id "<jobId>"
   ```
 - **macOS / Linux**:
   ```bash
   "<plugin-root>/scripts/dsh-bridge.sh" status
-  "<plugin-root>/scripts/dsh-bridge.sh" run --cwd "<workspace>" --permission-mode workspace-write --task "<prompt>"
+  "<plugin-root>/scripts/dsh-bridge.sh" start --cwd "<workspace>" --permission-mode workspace-write --task "<prompt>"
+  "<plugin-root>/scripts/dsh-bridge.sh" job --job-id "<jobId>"
   ```
 
 Both transports auto-discover `dsh` (`DSH_BIN` -> `PATH` -> Windows Registry `HKCU\Software\DeepSeekHarness\Command` -> Desktop shortcut -> standard install directories) and parse `dsh --profile headless --json` NDJSON events into clean JSON.

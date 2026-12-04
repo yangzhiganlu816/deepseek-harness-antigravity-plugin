@@ -10,6 +10,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export const ALLOWED_PERMISSION_MODES = new Set([
   'read-only',
@@ -27,6 +31,33 @@ export function getDshHome() {
     return path.resolve(process.env.DSH_HOME.trim());
   }
   return path.join(os.homedir(), '.dsh');
+}
+
+/**
+ * Return the directory used to persist async job logs and status snapshots.
+ */
+export function getJobsRoot(explicitRoot) {
+  if (explicitRoot && String(explicitRoot).trim()) {
+    return path.resolve(String(explicitRoot).trim());
+  }
+  if (process.env.DSH_COMMANDER_JOBS_DIR && process.env.DSH_COMMANDER_JOBS_DIR.trim()) {
+    return path.resolve(process.env.DSH_COMMANDER_JOBS_DIR.trim());
+  }
+  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
+    return path.join(path.resolve(process.env.PLUGIN_DATA.trim()), 'jobs');
+  }
+  return path.join(getDshHome(), 'commander-jobs');
+}
+
+/**
+ * Atomically write JSON via temp file + rename to prevent partial reads.
+ */
+export function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
 }
 
 function isExistingFile(p) {
@@ -256,19 +287,23 @@ export function buildDshRunArgs(options = {}) {
 }
 
 /**
- * Parse newline-delimited JSON events emitted by `dsh --profile headless --json`.
+ * Create an incremental NDJSON event-stream tracker for `dsh --profile headless --json`.
+ * Processes incoming stdout chunks line-by-line in real time and invokes `onEvent(evt, snapshot)`.
  */
-export function parseDshNdjson(rawStdout) {
-  const lines = String(rawStdout || '').split(/\r?\n/);
+export function createDshStreamTracker({ onEvent, onRawLine, maxRecentEvents = 25 } = {}) {
+  let buffer = '';
   const events = [];
   const textChunks = [];
   const thinkingChunks = [];
   const toolCalls = [];
   const nonJsonLines = [];
+  const recentEvents = [];
   let sessionId = null;
   let sessionCwd = null;
   let finalText = null;
   let finalReason = null;
+  let phase = 'initializing';
+  let currentTool = null;
   let turns = 0;
   let steps = 0;
   const usage = {
@@ -279,47 +314,102 @@ export function parseDshNdjson(rawStdout) {
     totalTokens: 0,
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
+  function recordMilestone(type, eventPhase, summary) {
+    recentEvents.push({
+      at: new Date().toISOString(),
+      type,
+      phase: eventPhase || type,
+      summary,
+    });
+    if (recentEvents.length > maxRecentEvents) {
+      recentEvents.shift();
+    }
+  }
+
+  function getSnapshot() {
+    const combinedText = finalText !== null ? finalText : textChunks.join('');
+    const combinedThinking = thinkingChunks.join('');
+    return {
+      sessionId,
+      cwd: sessionCwd,
+      phase,
+      currentTool,
+      text: combinedText,
+      thinkingLength: combinedThinking.length,
+      thinkingPreview: combinedThinking ? combinedThinking.slice(0, 500) : '',
+      turns,
+      steps,
+      toolCalls,
+      recentEvents: [...recentEvents],
+      usage: { ...usage },
+      reason: finalReason,
+      eventCount: events.length,
+      nonJsonLines,
+    };
+  }
+
+  function processLine(rawLine) {
+    const line = String(rawLine || '').trim();
+    if (!line) return;
+    if (typeof onRawLine === 'function') {
+      try {
+        onRawLine(line);
+      } catch {
+        // ignore observer errors
+      }
+    }
+
     let evt;
     try {
       evt = JSON.parse(line);
     } catch {
       nonJsonLines.push(line);
-      continue;
+      return;
     }
     events.push(evt);
 
     switch (evt.type) {
       case 'session':
+        phase = 'session';
         if (evt.sessionId) sessionId = evt.sessionId;
         if (evt.cwd) sessionCwd = evt.cwd;
+        recordMilestone('session', 'session', `Session started (${sessionId || 'pending'})`);
         break;
       case 'text':
       case 'delta':
+        phase = 'text';
         if (typeof evt.text === 'string') textChunks.push(evt.text);
         break;
       case 'thinking':
       case 'reasoning':
+        phase = 'thinking';
         if (typeof evt.text === 'string' && evt.text.length > 0) {
           thinkingChunks.push(evt.text);
         }
         break;
       case 'tool_call':
-      case 'tool_use':
+      case 'tool_use': {
+        phase = 'tool_call';
+        const toolName = evt.name || evt.tool || 'unknown';
+        currentTool = toolName;
         toolCalls.push({
           id: evt.id || evt.callId || null,
-          name: evt.name || evt.tool || 'unknown',
+          name: toolName,
           input: evt.input ?? evt.args ?? evt.arguments ?? null,
         });
+        recordMilestone('tool_call', 'tool_call', `Calling tool: ${toolName}`);
         break;
-      case 'tool_result':
+      }
+      case 'tool_result': {
+        phase = 'tool_result';
+        const toolName = evt.name || evt.tool || currentTool || 'tool_result';
+        const ok = evt.ok ?? !evt.isError;
+        currentTool = null;
         toolCalls.push({
           id: evt.id || evt.callId || null,
-          name: evt.name || evt.tool || 'tool_result',
+          name: toolName,
           isResult: true,
-          ok: evt.ok ?? !evt.isError,
+          ok,
           preview:
             typeof evt.output === 'string'
               ? evt.output.slice(0, 400)
@@ -327,52 +417,82 @@ export function parseDshNdjson(rawStdout) {
                 ? evt.text.slice(0, 400)
                 : null,
         });
+        recordMilestone('tool_result', 'tool_result', `Tool ${toolName} ${ok ? 'succeeded' : 'failed'}`);
         break;
+      }
       case 'status':
+        if (evt.phase) phase = evt.phase;
         if (evt.phase === 'turn_start' && typeof evt.turn === 'number') {
           turns = Math.max(turns, evt.turn);
-        }
-        if (evt.phase === 'step_start' && typeof evt.step === 'number') {
+          recordMilestone('status', 'turn_start', `Turn ${evt.turn} started`);
+        } else if (evt.phase === 'step_start' && typeof evt.step === 'number') {
           steps += 1;
-        }
-        if (evt.phase === 'step_end' && evt.usage && typeof evt.usage === 'object') {
+          recordMilestone('status', 'step_start', `Turn ${turns || 1} step ${evt.step} started`);
+        } else if (evt.phase === 'step_end' && evt.usage && typeof evt.usage === 'object') {
           usage.inputTokens += Number(evt.usage.inputTokens || 0);
           usage.outputTokens += Number(evt.usage.outputTokens || 0);
           usage.cacheReadTokens += Number(evt.usage.cacheReadTokens || 0);
           usage.cacheWriteTokens += Number(evt.usage.cacheWriteTokens || 0);
           usage.totalTokens += Number(evt.usage.totalTokens || 0);
-        }
-        if (evt.phase === 'turn_end' && evt.reason) {
+          recordMilestone(
+            'status',
+            'step_end',
+            `Step ${evt.step ?? steps} ended (${usage.totalTokens} total tokens)`
+          );
+        } else if (evt.phase === 'turn_end' && evt.reason) {
           finalReason = evt.reason;
+          currentTool = null;
+          recordMilestone('status', 'turn_end', `Turn ended (${evt.reason.kind || 'done'})`);
         }
         break;
       case 'final':
+        phase = 'final';
+        currentTool = null;
         if (evt.sessionId) sessionId = evt.sessionId;
         if (typeof evt.text === 'string') finalText = evt.text;
         if (evt.reason) finalReason = evt.reason;
+        recordMilestone('final', 'final', `Completed (${finalReason?.kind || 'done'})`);
         break;
       default:
         break;
     }
+
+    if (typeof onEvent === 'function') {
+      try {
+        onEvent(evt, getSnapshot());
+      } catch {
+        // ignore callback errors
+      }
+    }
   }
 
-  const combinedText = finalText !== null ? finalText : textChunks.join('');
-  const combinedThinking = thinkingChunks.join('');
-
   return {
-    sessionId,
-    cwd: sessionCwd,
-    text: combinedText,
-    thinkingLength: combinedThinking.length,
-    thinkingPreview: combinedThinking ? combinedThinking.slice(0, 500) : '',
-    turns,
-    steps,
-    toolCalls,
-    usage,
-    reason: finalReason,
-    eventCount: events.length,
-    nonJsonLines,
+    pushChunk(chunk) {
+      buffer += String(chunk || '');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    },
+    flush() {
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+      buffer = '';
+      return getSnapshot();
+    },
+    getSnapshot,
   };
+}
+
+/**
+ * Parse newline-delimited JSON events emitted by `dsh --profile headless --json`.
+ */
+export function parseDshNdjson(rawStdout) {
+  const tracker = createDshStreamTracker();
+  tracker.pushChunk(rawStdout);
+  return tracker.flush();
 }
 
 /**
@@ -391,8 +511,30 @@ function spawnDsh(binPath, args, spawnOptions = {}) {
   });
 }
 
+function killProcessTree(pid) {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000,
+      });
+      return;
+    } catch {
+      // fall back to process.kill
+    }
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Execute a task in DeepSeek Harness headless mode and return structured JSON results.
+ * Supports optional `onEvent(evt, snapshot)`, `onRawLine(line)`, and `onStderrChunk(chunk)` hooks.
  */
 export async function runDshTask(options = {}) {
   const {
@@ -408,6 +550,9 @@ export async function runDshTask(options = {}) {
     reasoningEffort,
     timeoutSeconds = 300,
     dshBin,
+    onEvent,
+    onRawLine,
+    onStderrChunk,
   } = options;
 
   if (!task || !String(task).trim()) {
@@ -448,6 +593,7 @@ export async function runDshTask(options = {}) {
 
   const startedAt = Date.now();
   const timeoutMs = Math.max(5, Number(timeoutSeconds || 300)) * 1000;
+  const tracker = createDshStreamTracker({ onEvent, onRawLine });
 
   try {
     const result = await new Promise((resolve, reject) => {
@@ -457,33 +603,28 @@ export async function runDshTask(options = {}) {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
-      let stdout = '';
       let stderr = '';
       let timedOut = false;
 
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill('SIGTERM');
-          setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
-          }, 3000);
-        } catch {
-          // ignore
-        }
+        killProcessTree(child.pid);
       }, timeoutMs);
 
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', (chunk) => {
-        stdout += chunk;
+        tracker.pushChunk(chunk);
       });
       child.stderr.on('data', (chunk) => {
         stderr += chunk;
+        if (typeof onStderrChunk === 'function') {
+          try {
+            onStderrChunk(chunk);
+          } catch {
+            // ignore
+          }
+        }
       });
 
       child.on('error', (err) => {
@@ -493,7 +634,7 @@ export async function runDshTask(options = {}) {
 
       child.on('close', (code, signal) => {
         clearTimeout(timer);
-        resolve({ code, signal, stdout, stderr, timedOut });
+        resolve({ code, signal, stderr, timedOut });
       });
 
       // Write prompt to stdin and close stdin cleanly
@@ -502,7 +643,7 @@ export async function runDshTask(options = {}) {
     });
 
     const durationMs = Date.now() - startedAt;
-    const parsed = parseDshNdjson(result.stdout);
+    const parsed = tracker.flush();
     const ok =
       !result.timedOut &&
       result.code === 0 &&
@@ -526,6 +667,7 @@ export async function runDshTask(options = {}) {
       turns: parsed.turns,
       steps: parsed.steps,
       toolCalls: parsed.toolCalls,
+      recentEvents: parsed.recentEvents,
       usage: parsed.usage,
       reason: parsed.reason,
       diagnostics: result.stderr.trim().slice(0, 4000),
@@ -804,5 +946,338 @@ export async function manageDshPlugins({
     packages,
     stdout: res.stdout.trim().slice(0, 6000),
     stderr: res.stderr.trim().slice(0, 4000),
+  };
+}
+
+function isPidAlive(pid) {
+  if (!pid || typeof pid !== 'number' || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function validateJobId(jobId) {
+  const clean = String(jobId || '').trim();
+  if (!clean || !/^[a-zA-Z0-9._-]+$/.test(clean)) {
+    throw new Error(`Invalid jobId: "${jobId}"`);
+  }
+  return clean;
+}
+
+/**
+ * Start a DeepSeek Harness task asynchronously in a detached background worker.
+ * Returns immediately with a `jobId` and paths to live `status.json` / `events.ndjson`.
+ */
+export function startDshJob(options = {}) {
+  const {
+    task,
+    cwd,
+    sessionId,
+    permissionMode = 'workspace-write',
+    approvalPolicy = 'never',
+    addDirs = [],
+    profile = 'headless',
+    provider,
+    model,
+    reasoningEffort,
+    timeoutSeconds = 600,
+    dshBin,
+    jobsRoot,
+  } = options;
+
+  if (!task || !String(task).trim()) {
+    throw new Error('`task` is required and cannot be empty.');
+  }
+  if (!ALLOWED_PERMISSION_MODES.has(permissionMode)) {
+    throw new Error(
+      `Invalid permissionMode "${permissionMode}". Expected one of: ${[...ALLOWED_PERMISSION_MODES].join(', ')}`
+    );
+  }
+  if (!ALLOWED_APPROVAL_POLICIES.has(approvalPolicy)) {
+    throw new Error(
+      `Invalid approvalPolicy "${approvalPolicy}". Expected one of: ${[...ALLOWED_APPROVAL_POLICIES].join(', ')}`
+    );
+  }
+
+  const resolved = resolveDshBinary(dshBin);
+  if (!resolved) {
+    throw new Error(
+      'Could not locate DeepSeek Harness CLI (`dsh` / `dsh.cmd`). Install DeepSeek Harness or set the DSH_BIN environment variable.'
+    );
+  }
+
+  const workDir = cwd ? path.resolve(cwd) : process.cwd();
+  if (!isExistingDir(workDir)) {
+    throw new Error(`Working directory does not exist: ${workDir}`);
+  }
+
+  const root = getJobsRoot(jobsRoot);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const jobId = `job-${stamp}-${crypto.randomBytes(3).toString('hex')}`;
+  const jobDir = path.join(root, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const startedAt = new Date().toISOString();
+  const requestPayload = {
+    jobId,
+    startedAt,
+    task: String(task),
+    cwd: workDir,
+    sessionId: sessionId || null,
+    permissionMode,
+    approvalPolicy,
+    addDirs,
+    profile,
+    provider: provider || null,
+    model: model || null,
+    reasoningEffort: reasoningEffort || null,
+    timeoutSeconds: Number(timeoutSeconds || 600),
+    dshBin: resolved.bin,
+  };
+
+  const requestPath = path.join(jobDir, 'request.json');
+  const statusPath = path.join(jobDir, 'status.json');
+  const eventsPath = path.join(jobDir, 'events.ndjson');
+  const stderrPath = path.join(jobDir, 'stderr.log');
+
+  writeJsonAtomic(requestPath, requestPayload);
+  writeJsonAtomic(statusPath, {
+    jobId,
+    status: 'starting',
+    phase: 'queued',
+    startedAt,
+    updatedAt: startedAt,
+    cwd: workDir,
+    profile,
+    permissionMode,
+    sessionId: sessionId || null,
+    turns: 0,
+    steps: 0,
+    currentTool: null,
+    toolCallsCount: 0,
+    recentEvents: [],
+    textPreview: '',
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+  });
+  fs.writeFileSync(eventsPath, '', 'utf8');
+  fs.writeFileSync(stderrPath, '', 'utf8');
+
+  const workerPath = path.join(__dirname, 'dsh-job-worker.mjs');
+  const workerEnv = { ...process.env };
+  // Preserve Electron-as-Node mode when launched via agy-node or Electron binaries.
+  if (/(antigravity|deepseek harness)\.exe$/i.test(process.execPath)) {
+    workerEnv.ELECTRON_RUN_AS_NODE = '1';
+  }
+
+  const child = spawn(process.execPath, [workerPath, jobDir], {
+    cwd: workDir,
+    env: workerEnv,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+
+  return {
+    ok: true,
+    jobId,
+    status: 'running',
+    pid: child.pid,
+    startedAt,
+    cwd: workDir,
+    profile,
+    permissionMode,
+    jobDir,
+    statusFile: statusPath,
+    eventsFile: eventsPath,
+  };
+}
+
+/**
+ * Inspect live progress and recent streaming events for an asynchronous DeepSeek Harness job.
+ */
+export function getDshJobStatus({
+  jobId,
+  jobsRoot,
+  tailEvents = 15,
+  includeFullText = false,
+} = {}) {
+  const cleanId = validateJobId(jobId);
+  const root = getJobsRoot(jobsRoot);
+  const jobDir = path.join(root, cleanId);
+  const statusPath = path.join(jobDir, 'status.json');
+  const eventsPath = path.join(jobDir, 'events.ndjson');
+
+  if (!isExistingFile(statusPath)) {
+    return {
+      ok: false,
+      jobId: cleanId,
+      error: `Job "${cleanId}" not found under ${root}`,
+    };
+  }
+
+  const statusData = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+
+  // Detect unexpected worker termination after startup grace period.
+  if (
+    (statusData.status === 'running' || statusData.status === 'starting') &&
+    statusData.pid &&
+    !isPidAlive(statusData.pid) &&
+    Date.now() - Date.parse(statusData.startedAt || 0) > 2500
+  ) {
+    statusData.status = 'exited_unexpectedly';
+    statusData.ok = false;
+    statusData.currentTool = null;
+    writeJsonAtomic(statusPath, statusData);
+  }
+
+  const clampedTail = Math.max(0, Math.min(50, Number(tailEvents ?? 15)));
+  const recentEvents = Array.isArray(statusData.recentEvents)
+    ? statusData.recentEvents.slice(-clampedTail)
+    : [];
+
+  const elapsedMs = statusData.durationMs
+    ? statusData.durationMs
+    : statusData.startedAt
+      ? Math.max(0, Date.now() - Date.parse(statusData.startedAt))
+      : 0;
+
+  const isTerminal = ['completed', 'failed', 'timed_out', 'cancelled', 'exited_unexpectedly'].includes(
+    statusData.status
+  );
+
+  const response = {
+    ok: statusData.status === 'completed' ? Boolean(statusData.ok) : statusData.status !== 'failed' && statusData.status !== 'exited_unexpectedly',
+    jobId: cleanId,
+    status: statusData.status,
+    isTerminal,
+    phase: statusData.phase || null,
+    pid: statusData.pid || null,
+    elapsedMs,
+    startedAt: statusData.startedAt || null,
+    updatedAt: statusData.updatedAt || null,
+    finishedAt: statusData.finishedAt || null,
+    sessionId: statusData.sessionId || null,
+    cwd: statusData.cwd || null,
+    turns: statusData.turns || 0,
+    steps: statusData.steps || 0,
+    currentTool: statusData.currentTool || null,
+    toolCallsCount: statusData.toolCallsCount || 0,
+    recentEvents,
+    textPreview: statusData.textPreview || '',
+    usage: statusData.usage || null,
+    statusFile: statusPath,
+    eventsFile: eventsPath,
+  };
+
+  if (isTerminal || includeFullText) {
+    if (typeof statusData.text === 'string') {
+      response.text = statusData.text;
+    }
+    if (Array.isArray(statusData.toolCalls)) {
+      response.toolCalls = statusData.toolCalls;
+    }
+    if (statusData.diagnostics) {
+      response.diagnostics = statusData.diagnostics;
+    }
+    if (statusData.error) {
+      response.error = statusData.error;
+    }
+    if (statusData.reason) {
+      response.reason = statusData.reason;
+    }
+  }
+
+  return response;
+}
+
+/**
+ * List active and recent asynchronous DeepSeek Harness jobs.
+ */
+export function listDshJobs({ limit = 20, statusFilter = '', jobsRoot } = {}) {
+  const root = getJobsRoot(jobsRoot);
+  if (!isExistingDir(root)) {
+    return { jobsRoot: root, total: 0, jobs: [] };
+  }
+
+  const filterLower = String(statusFilter || '').trim().toLowerCase();
+  const items = [];
+
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const statusPath = path.join(root, entry.name, 'status.json');
+    if (!isExistingFile(statusPath)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+      if (filterLower && String(data.status || '').toLowerCase() !== filterLower) continue;
+      items.push({
+        jobId: data.jobId || entry.name,
+        status: data.status || 'unknown',
+        phase: data.phase || null,
+        sessionId: data.sessionId || null,
+        cwd: data.cwd || null,
+        turns: data.turns || 0,
+        steps: data.steps || 0,
+        currentTool: data.currentTool || null,
+        startedAt: data.startedAt || null,
+        updatedAt: data.updatedAt || null,
+        totalTokens: data.usage?.totalTokens || 0,
+      });
+    } catch {
+      // ignore corrupted status files
+    }
+  }
+
+  items.sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+  const clampedLimit = Math.max(1, Math.min(100, Number(limit || 20)));
+  return {
+    jobsRoot: root,
+    total: items.length,
+    jobs: items.slice(0, clampedLimit),
+  };
+}
+
+/**
+ * Cancel a running asynchronous DeepSeek Harness job and terminate its process tree.
+ */
+export function cancelDshJob({ jobId, jobsRoot } = {}) {
+  const cleanId = validateJobId(jobId);
+  const root = getJobsRoot(jobsRoot);
+  const statusPath = path.join(root, cleanId, 'status.json');
+  if (!isExistingFile(statusPath)) {
+    return {
+      ok: false,
+      jobId: cleanId,
+      error: `Job "${cleanId}" not found under ${root}`,
+    };
+  }
+
+  const statusData = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+  const wasRunning = statusData.status === 'running' || statusData.status === 'starting';
+
+  if (wasRunning && statusData.pid) {
+    killProcessTree(statusData.pid);
+  }
+
+  const updated = {
+    ...statusData,
+    status: wasRunning ? 'cancelled' : statusData.status,
+    phase: wasRunning ? 'cancelled' : statusData.phase,
+    ok: false,
+    currentTool: null,
+    finishedAt: statusData.finishedAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(statusPath, updated);
+
+  return {
+    ok: true,
+    jobId: cleanId,
+    cancelled: wasRunning,
+    status: updated.status,
+    sessionId: updated.sessionId || null,
   };
 }

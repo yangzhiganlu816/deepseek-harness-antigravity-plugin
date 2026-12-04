@@ -18,12 +18,16 @@
 
 import fs from 'node:fs';
 import {
+  cancelDshJob,
+  getDshJobStatus,
   inspectDshStatus,
+  listDshJobs,
   listDshSessions,
   listProfilePlugins,
   manageDshPlugins,
   runDshBatchTasks,
   runDshTask,
+  startDshJob,
 } from './dsh-core.mjs';
 
 function parseArgs(argv) {
@@ -58,13 +62,17 @@ function printHelp() {
 Commands:
   status                         Inspect local DeepSeek Harness installation and profiles
   run                            Dispatch a single task to DeepSeek Harness headless mode
+  start                          Start a task asynchronously in the background and return jobId
+  job --job-id <id>              Check live streaming progress and recent events for a background job
+  jobs                           List active and recent background jobs
+  cancel --job-id <id>           Cancel a running background job
   batch --file <tasks.json>      Run multiple tasks in parallel with bounded concurrency
   sessions                       List recent DeepSeek Harness sessions under $DSH_HOME/sessions
   plugins                        List installed plugins for a profile
   plugin-add <pkgs...>           Install plugins into a DeepSeek Harness profile
   plugin-remove <pkgs...>        Remove plugins from a DeepSeek Harness profile
 
-Options for 'run':
+Options for 'run' / 'start':
   --task <text>                  Task prompt (or pass --task-file <path> / pipe via stdin)
   --task-file <path>             Read task prompt from a UTF-8 file
   --cwd <path>                   Target workspace directory (default: current directory)
@@ -118,7 +126,7 @@ async function main() {
         dshBin: flags['dsh-bin'],
         timeoutSeconds: flags.timeout ? Number(flags.timeout) : 180,
       });
-    } else if (command === 'run') {
+    } else if (command === 'run' || command === 'start') {
       let taskText = flags.task;
       if (!taskText && flags['task-file']) {
         taskText = fs.readFileSync(flags['task-file'], 'utf8');
@@ -129,7 +137,7 @@ async function main() {
       if (!taskText) {
         taskText = await readStdinIfPiped();
       }
-      output = await runDshTask({
+      const taskOptions = {
         task: taskText,
         cwd: flags.cwd,
         sessionId: flags['session-id'],
@@ -140,8 +148,24 @@ async function main() {
         provider: flags.provider,
         model: flags.model,
         reasoningEffort: flags['reasoning-effort'],
-        timeoutSeconds: flags.timeout ? Number(flags.timeout) : 300,
+        timeoutSeconds: flags.timeout ? Number(flags.timeout) : command === 'start' ? 600 : 300,
         dshBin: flags['dsh-bin'],
+      };
+      output = command === 'start' ? startDshJob(taskOptions) : await runDshTask(taskOptions);
+    } else if (command === 'job') {
+      output = getDshJobStatus({
+        jobId: flags['job-id'] || positionals[0],
+        tailEvents: flags.tail ? Number(flags.tail) : 15,
+        includeFullText: Boolean(flags.full),
+      });
+    } else if (command === 'jobs') {
+      output = listDshJobs({
+        limit: flags.limit ? Number(flags.limit) : 20,
+        statusFilter: flags.status || '',
+      });
+    } else if (command === 'cancel') {
+      output = cancelDshJob({
+        jobId: flags['job-id'] || positionals[0],
       });
     } else if (command === 'batch') {
       if (!flags.file) {

@@ -7,9 +7,14 @@ import test from 'node:test';
 import {
   buildDshRunArgs,
   buildOverridePatchYaml,
+  cancelDshJob,
+  createDshStreamTracker,
+  getDshJobStatus,
+  listDshJobs,
   listDshSessions,
   listProfilePlugins,
   parseDshNdjson,
+  startDshJob,
 } from '../scripts/dsh-core.mjs';
 import { handleJsonRpcMessage, TOOLS } from '../scripts/mcp-server.mjs';
 
@@ -140,6 +145,7 @@ test('MCP server responds cleanly to initialize, ping, tools/list, and tools/cal
   });
   assert.equal(initResp.result.protocolVersion, '2025-03-26');
   assert.equal(initResp.result.serverInfo.name, 'deepseek-harness-commander');
+  assert.ok(initResp.result.capabilities.logging);
 
   const notifResp = await handleJsonRpcMessage({
     jsonrpc: '2.0',
@@ -154,6 +160,10 @@ test('MCP server responds cleanly to initialize, ping, tools/list, and tools/cal
   });
   assert.equal(listResp.result.tools.length, TOOLS.length);
   assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_run_task'));
+  assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_start_task'));
+  assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_get_task'));
+  assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_list_tasks'));
+  assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_cancel_task'));
   assert.ok(listResp.result.tools.some((t) => t.name === 'dsh_batch_tasks'));
 
   const statusResp = await handleJsonRpcMessage({
@@ -166,4 +176,176 @@ test('MCP server responds cleanly to initialize, ping, tools/list, and tools/cal
   const body = JSON.parse(statusResp.result.content[0].text);
   assert.equal(typeof body.installed, 'boolean');
   assert.equal(typeof body.dshHome, 'string');
+});
+
+test('createDshStreamTracker handles split NDJSON chunks and live tool state', () => {
+  const seen = [];
+  const tracker = createDshStreamTracker({
+    onEvent: (evt, snap) => {
+      seen.push({ type: evt.type, phase: snap.phase, currentTool: snap.currentTool });
+    },
+  });
+
+  const line1 = JSON.stringify({ type: 'session', sessionId: 'sess-stream-1', cwd: '/work' });
+  const line2 = JSON.stringify({ type: 'tool_call', id: 't1', name: 'read_file', input: { path: 'a.js' } });
+  const line3 = JSON.stringify({ type: 'tool_result', id: 't1', name: 'read_file', ok: true, output: 'ok' });
+
+  // Split line2 across two chunks to ensure line buffering works properly.
+  tracker.pushChunk(`${line1}\n${line2.slice(0, 20)}`);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].phase, 'session');
+
+  tracker.pushChunk(`${line2.slice(20)}\n`);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].currentTool, 'read_file');
+
+  tracker.pushChunk(`${line3}\n`);
+  const snap = tracker.flush();
+  assert.equal(snap.currentTool, null);
+  assert.equal(snap.recentEvents.length, 3);
+  assert.equal(snap.sessionId, 'sess-stream-1');
+});
+
+function createMockDshBinary(dir, { delayMs = 80, longHang = false } = {}) {
+  const mockScript = path.join(dir, 'mock-dsh.mjs');
+  fs.writeFileSync(
+    mockScript,
+    `
+import fs from 'node:fs';
+const input = fs.readFileSync(0, 'utf8');
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+emit({ type: 'session', sessionId: 'session-mock-1', cwd: process.cwd() });
+emit({ type: 'status', phase: 'turn_start', turn: 1 });
+emit({ type: 'status', phase: 'step_start', turn: 1, step: 1 });
+emit({ type: 'tool_call', id: 'tc-1', name: 'run_tests', input: { cmd: 'npm test' } });
+setTimeout(() => {
+  if (${longHang ? 'true' : 'false'}) return;
+  emit({ type: 'tool_result', id: 'tc-1', name: 'run_tests', ok: true, output: '5 passed' });
+  emit({ type: 'text', text: 'MOCK_OK:' + input.trim() });
+  emit({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 15 } });
+  emit({ type: 'status', phase: 'turn_end', turn: 1, reason: { kind: 'completed' } });
+  emit({ type: 'final', sessionId: 'session-mock-1', reason: { kind: 'completed' }, text: 'MOCK_OK:' + input.trim() });
+  process.exit(0);
+}, ${delayMs});
+`,
+    'utf8'
+  );
+
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, 'mock-dsh.cmd');
+    const needElectronNode = /(antigravity|deepseek harness)\.exe$/i.test(process.execPath);
+    fs.writeFileSync(
+      cmdPath,
+      `@echo off\r\n${needElectronNode ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : ''}"${process.execPath}" "${mockScript}" %*\r\n`,
+      'utf8'
+    );
+    return cmdPath;
+  }
+  const shPath = path.join(dir, 'mock-dsh.sh');
+  fs.writeFileSync(
+    shPath,
+    `#!/usr/bin/env bash\n${/(antigravity|deepseek harness)$/i.test(process.execPath) ? 'export ELECTRON_RUN_AS_NODE=1\n' : ''}exec "${process.execPath}" "${mockScript}" "$@"\n`,
+    'utf8'
+  );
+  fs.chmodSync(shPath, 0o755);
+  return shPath;
+}
+
+test('MCP dsh_run_task streams notifications/progress and notifications/message in real time', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mcp-stream-'));
+  try {
+    const mockBin = createMockDshBinary(tmpDir, { delayMs: 60 });
+    const notifications = [];
+    const resp = await handleJsonRpcMessage(
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'dsh_run_task',
+          _meta: { progressToken: 'prog-42' },
+          arguments: {
+            task: 'HELLO',
+            cwd: tmpDir,
+            permissionMode: 'read-only',
+            dshBin: mockBin,
+          },
+        },
+      },
+      {
+        notify: (method, params) => notifications.push({ method, params }),
+      }
+    );
+
+    assert.equal(resp.result.isError, false);
+    const body = JSON.parse(resp.result.content[0].text);
+    assert.equal(body.ok, true);
+    assert.equal(body.text, 'MOCK_OK:HELLO');
+
+    const progressMsgs = notifications.filter((n) => n.method === 'notifications/progress');
+    const logMsgs = notifications.filter((n) => n.method === 'notifications/message');
+    assert.ok(progressMsgs.length >= 4);
+    assert.ok(progressMsgs.every((m) => m.params.progressToken === 'prog-42'));
+    assert.ok(logMsgs.some((m) => String(m.params.data.message).includes('run_tests')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Async background job lifecycle: startDshJob, getDshJobStatus, listDshJobs, and cancelDshJob', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-async-job-'));
+  const jobsRoot = path.join(tmpDir, 'jobs');
+  try {
+    const fastBin = createMockDshBinary(tmpDir, { delayMs: 250 });
+    const started = startDshJob({
+      task: 'ASYNC_PING',
+      cwd: tmpDir,
+      permissionMode: 'read-only',
+      dshBin: fastBin,
+      jobsRoot,
+    });
+    assert.equal(started.ok, true);
+    assert.ok(started.jobId.startsWith('job-'));
+
+    // Poll until completed (up to 6s)
+    let latest;
+    let sawRunning = false;
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      latest = getDshJobStatus({ jobId: started.jobId, jobsRoot });
+      if (latest.status === 'running' || latest.status === 'starting') {
+        sawRunning = true;
+      }
+      if (latest.isTerminal) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    assert.equal(sawRunning, true);
+    assert.equal(latest.status, 'completed');
+    assert.equal(latest.ok, true);
+    assert.equal(latest.text, 'MOCK_OK:ASYNC_PING');
+    assert.equal(latest.usage.totalTokens, 15);
+
+    const listed = listDshJobs({ jobsRoot });
+    assert.equal(listed.total, 1);
+    assert.equal(listed.jobs[0].jobId, started.jobId);
+
+    // Test cancelling a hanging job
+    const hangDir = path.join(tmpDir, 'hang');
+    fs.mkdirSync(hangDir, { recursive: true });
+    const hangBin = createMockDshBinary(hangDir, { delayMs: 30000, longHang: true });
+    const hangJob = startDshJob({
+      task: 'HANG',
+      cwd: tmpDir,
+      permissionMode: 'read-only',
+      dshBin: hangBin,
+      jobsRoot,
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const cancelled = cancelDshJob({ jobId: hangJob.jobId, jobsRoot });
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.status, 'cancelled');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
